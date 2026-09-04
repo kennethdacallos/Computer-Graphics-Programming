@@ -1,20 +1,36 @@
 // =============================================================================
 //  Computer Graphics Programming
-//  Lesson: Uniforms and Transformations
+//  LAB ACTIVITY B - INDEXED DRAWS
 //  University of Perpetual Help System DALTA - College of Computer Studies
 //
-//  This is the finished lesson code and the STARTING POINT for the lab
-//  activity at the bottom of this file. Build it, run it, make sure you get a
-//  red triangle sliding, spinning and pulsing. Only then start the activity.
+//  THIS FILE ALREADY BUILDS AND RUNS. Compile it first. You should get a
+//  3-sided pyramid spinning like a spinning top. Fix any build problem before
+//  you change anything.
+//
+//  THERE ARE NO TODO MARKERS AND NO CONSTANTS TO SWAP. Every value you need to
+//  change is a plain number sitting inside a function. Working out WHICH
+//  number does WHAT, and where it lives, is part of the task.
+//
+//  The brief and the hand-in list are at the BOTTOM of this file.
+//
+//  ---------------------------------------------------------------------------
+//  WHAT THIS PROGRAM DOES RIGHT NOW
+//    - A FOURTH vertex, pushed back along z. First use of the third dimension.
+//    - An INDEX BUFFER (IBO), so the four corners are defined once and then
+//      referred to by number.
+//    - glDrawElements instead of glDrawArrays.
+//    - DEPTH TESTING, without which the wrong face draws on top.
+//    - Rotation restored, around the Y axis so the depth is visible.
+//
+//  WHAT YOU SHOULD SEE
+//    A pyramid spinning like a spinning top, with faces correctly hiding each
+//    other. It will still look oddly flat and distorted. That is expected:
+//    there is no projection matrix yet. Lesson 5 fixes it.
 //
 //  Build (Visual Studio Community, x64):
 //    Linker -> Input:  opengl32.lib  glfw3.lib  glew32.lib
-//    Copy glew32.dll into the same folder as the built .exe
-//    GLM 1.0.3 is header-only: download it from github.com/g-truc/glm and
-//    drop the inner glm folder into your include directory. Nothing to link.
-//    Do NOT define GLEW_STATIC.
-//
-//  This project must contain exactly ONE .cpp file with a main() function.
+//    Copy glew32.dll next to the built .exe
+//    GLM 1.0.3 is header-only. Only ONE .cpp may define main().
 // =============================================================================
 
 #include <stdio.h>
@@ -28,107 +44,119 @@
 #include <glm/gtc/matrix_transform.hpp>
 #include <glm/gtc/type_ptr.hpp>
 
-// Window size
 const GLint WIDTH = 800, HEIGHT = 600;
-
-// glm::rotate wants RADIANS. We think in degrees, so we convert.
-// Write your angle in degrees, then multiply by this.
 const float toRadians = 3.14159265f / 180.0f;
 
-// OpenGL hands back IDs, not objects. These four are all we need.
-GLuint VAO, VBO, shader, uniformModel;
+GLuint VAO, VBO, IBO, shader, uniformModel;
 
-// --- Animation state: plain C++ bookkeeping, never touches OpenGL directly ---
-
-// Sliding left and right
-bool  direction = true;      // true = moving right
-float triOffset = 0.0f;      // current position
-float triMaxOffset = 0.7f;      // turn around at +/- this
-float triIncrement = 0.0005f;   // distance added each frame
-
-// Spinning
-float curAngle = 0.0f;          // degrees
-
-// Pulsing
-bool  sizeDirection = true;     // true = growing
-float curSize = 0.4f;
-float maxSize = 0.8f;
-float minSize = 0.1f;
+float curAngle = 0.0f;
 
 // -----------------------------------------------------------------------------
-//  VERTEX SHADER  (Stage 2 - runs once per vertex)
+//  VERTEX SHADER
 // -----------------------------------------------------------------------------
-//  Notice how little is here. There are no hard-coded numbers left. Everything
-//  about position, angle and size arrives inside the model matrix, so this
-//  shader never has to change again.
+//  The new line is the "out". Anything you write to an out here is passed on
+//  to the fragment shader, and it arrives INTERPOLATED. You do not switch that
+//  on, it is simply what happens on the way.
 //
-//  >>> ACTIVITY TASK 2 lives here: add your uniform float yShift. <<<
+//  WHY THE clamp
+//    Positions run -1.0 to 1.0.  Colour channels run 0.0 to 1.0.
+//    The bottom left corner is (-1.0, -1.0, 0.0), which as a colour is minus
+//    red, minus green, no blue. That renders as a dead black area.
+//    clamp pushes anything below 0.0 up to 0.0, so the shape stays colourful.
+//
+//    TRY IT: delete the clamp, run it, look at the bottom left, then put it
+//    back. The reason is much clearer once you have seen the black.
 // -----------------------------------------------------------------------------
 static const char* vShader = "                                  \n\
 #version 460                                                     \n\
                                                                  \n\
 layout (location = 0) in vec3 pos;                               \n\
                                                                  \n\
+out vec3 vCol;                                                   \n\
+                                                                 \n\
 uniform mat4 model;                                              \n\
                                                                  \n\
 void main()                                                      \n\
 {                                                                \n\
     gl_Position = model * vec4(pos, 1.0);                        \n\
+    vCol = clamp(pos, 0.0, 1.0);                                 \n\
 }";
 
 // -----------------------------------------------------------------------------
-//  FRAGMENT SHADER  (Stage 8 - runs once per fragment)
+//  FRAGMENT SHADER
+// -----------------------------------------------------------------------------
+//  The "in" must match the vertex shader's "out" in BOTH name and type.
+//  A mismatch is a link error, which your link status check will report.
+//
+//  vCol here is NOT the value the vertex shader wrote. It is the blend
+//  calculated for this one fragment, weighted by how close it sits to each
+//  of the three corners.
 // -----------------------------------------------------------------------------
 static const char* fShader = "                                   \n\
 #version 460                                                     \n\
+                                                                 \n\
+in vec3 vCol;                                                    \n\
                                                                  \n\
 out vec4 colour;                                                 \n\
                                                                  \n\
 void main()                                                      \n\
 {                                                                \n\
-    colour = vec4(1.0, 0.0, 0.0, 1.0);                           \n\
+    colour = vec4(vCol, 1.0);                                    \n\
 }";
 
-// -----------------------------------------------------------------------------
-//  CreateTriangle - Stage 1: Vertex Specification
-// -----------------------------------------------------------------------------
-void CreateTriangle()
+void CreateObject()
 {
-    // Three points, read three floats at a time as x, y, z.
-    // The screen runs -1 to 1 on both axes, with 0,0 in the middle.
-    //
-    // >>> ACTIVITY TASK 1 lives here: replace these with your polygon. <<<
+    // Four corners, each written ONCE.
+    // Vertex 1 is the new one: same height as the other two base corners, but
+    // pushed back along z. This is the first time we use the third dimension.
     GLfloat vertices[] = {
-        -1.0f, -1.0f, 0.0f,   // bottom left
-         1.0f, -1.0f, 0.0f,   // bottom right
-         0.0f,  1.0f, 0.0f    // top middle
+        -1.0f, -1.0f,  0.0f,    // 0  base, back left
+         0.0f, -1.0f,  1.0f,    // 1  base, forward     <-- NEW
+         1.0f, -1.0f,  0.0f,    // 2  base, back right
+         0.0f,  1.0f,  0.0f     // 3  apex
+    };
+
+    // Four triangles built from those four corners.
+    // 12 index values, but only 4 vertices stored. Without indexing you would
+    // have to write out 12 full vertices, repeating most corners three times.
+    //
+    // Sanity check for any closed solid: every edge is shared by exactly two
+    // faces. These four triples satisfy that. If your shape has a hole, this
+    // is the check to run.
+    unsigned int indices[] = {
+        0, 3, 1,    // side
+        1, 3, 2,    // side
+        2, 3, 0,    // side
+        0, 1, 2     // base   (all three y values are -1)
     };
 
     glGenVertexArrays(1, &VAO);
     glBindVertexArray(VAO);
 
+    // The index buffer. Same three steps as the VBO, only the TARGET
+    // changes: GL_ELEMENT_ARRAY_BUFFER instead of GL_ARRAY_BUFFER.
+    // Because it is bound while the VAO is bound, the VAO remembers it.
+    glGenBuffers(1, &IBO);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, IBO);
+    glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(indices), indices, GL_STATIC_DRAW);
+
     glGenBuffers(1, &VBO);
     glBindBuffer(GL_ARRAY_BUFFER, VBO);
 
     glBufferData(GL_ARRAY_BUFFER, sizeof(vertices), vertices, GL_STATIC_DRAW);
-
-    //   0        -> matches layout (location = 0) in the vertex shader
-    //   3        -> three values per vertex (x, y, z)
-    //   GL_FLOAT -> the values are GLfloats
-    //   GL_FALSE -> do not normalise them
-    //   0        -> stride: tightly packed, no gaps to skip
-    //   0        -> offset: start at the very first value
     glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 0, 0);
     glEnableVertexAttribArray(0);
 
     glBindBuffer(GL_ARRAY_BUFFER, 0);
 
+    // ORDER MATTERS HERE.
+    // Unbind the VAO FIRST, then the element array buffer. Do it the other way
+    // round and the VAO records that the index buffer was detached, so the
+    // draw call finds no indices and nothing appears, with no error message.
     glBindVertexArray(0);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
 }
 
-// -----------------------------------------------------------------------------
-//  AddShader - builds ONE shader and attaches it to the program
-// -----------------------------------------------------------------------------
 void AddShader(GLuint theProgram, const char* shaderCode, GLenum shaderType)
 {
     GLuint theShader = glCreateShader(shaderType);
@@ -142,8 +170,6 @@ void AddShader(GLuint theProgram, const char* shaderCode, GLenum shaderType)
     glShaderSource(theShader, 1, theCode, codeLength);
     glCompileShader(theShader);
 
-    // Shader functions report on ONE shader. Program functions report on the
-    // linked whole. Mixing them up is the classic copy-paste bug.
     GLint result = 0;
     GLchar eLog[1024] = { 0 };
 
@@ -158,9 +184,6 @@ void AddShader(GLuint theProgram, const char* shaderCode, GLenum shaderType)
     glAttachShader(theProgram, theShader);
 }
 
-// -----------------------------------------------------------------------------
-//  CompileShaders - builds the program, links it, and finds the uniform
-// -----------------------------------------------------------------------------
 void CompileShaders()
 {
     shader = glCreateProgram();
@@ -177,6 +200,7 @@ void CompileShaders()
     GLint result = 0;
     GLchar eLog[1024] = { 0 };
 
+    // A name or type mismatch between out vCol and in vCol shows up HERE.
     glLinkProgram(shader);
     glGetProgramiv(shader, GL_LINK_STATUS, &result);
     if (!result)
@@ -195,15 +219,9 @@ void CompileShaders()
         return;
     }
 
-    // Find the uniform by NAME. This must happen AFTER linking, because before
-    // that the variable does not have a location yet.
-    // A typo here returns -1 and then fails silently. Spell it exactly.
     uniformModel = glGetUniformLocation(shader, "model");
 }
 
-// -----------------------------------------------------------------------------
-//  main
-// -----------------------------------------------------------------------------
 int main()
 {
     if (!glfwInit())
@@ -213,13 +231,12 @@ int main()
         return 1;
     }
 
-    // Ask for OpenGL 4.6 core profile, the latest version of the spec.
     glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 4);
     glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 6);
     glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE);
     glfwWindowHint(GLFW_OPENGL_FORWARD_COMPAT, GL_TRUE);
 
-    GLFWwindow* mainWindow = glfwCreateWindow(WIDTH, HEIGHT, "Uniforms and Transformations", NULL, NULL);
+    GLFWwindow* mainWindow = glfwCreateWindow(WIDTH, HEIGHT, "Activity B: Indexed Draws", NULL, NULL);
     if (!mainWindow)
     {
         printf("GLFW window creation failed!\n");
@@ -241,74 +258,56 @@ int main()
         return 1;
     }
 
+    // Without this, OpenGL draws triangles in the order you listed them and
+    // has no idea which are nearer. The wrong face wins. See also the extra
+    // GL_DEPTH_BUFFER_BIT in glClear below: you need BOTH lines, not one.
+    glEnable(GL_DEPTH_TEST);
+
     glViewport(0, 0, bufferWidth, bufferHeight);
 
-    // --- Setup: happens ONCE, before the loop ---
-    CreateTriangle();
+    CreateObject();
     CompileShaders();
 
-    // --- Render loop: happens EVERY FRAME ---
     while (!glfwWindowShouldClose(mainWindow))
     {
         glfwPollEvents();
 
-        // ---- Update the animation values ----
-
-        // Slide left and right, turning around at the limits.
-        // abs() collapses both bounds into a single test.
-        if (direction) { triOffset += triIncrement; }
-        else { triOffset -= triIncrement; }
-
-        if (std::abs(triOffset) >= triMaxOffset)
-        {
-            direction = !direction;   // flip the flag in one line
-        }
-
-        // Spin. The wrap at 360 is not required, it just stops the
-        // number growing without limit if the program runs for hours.
-        curAngle += 0.05f;
+        curAngle += 0.1f;
         if (curAngle >= 360.0f)
         {
             curAngle -= 360.0f;
         }
 
-        // Pulse. Either bound flips the direction, so one if handles both.
-        if (sizeDirection) { curSize += 0.0001f; }
-        else { curSize -= 0.0001f; }
-
-        if (curSize >= maxSize || curSize <= minSize)
-        {
-            sizeDirection = !sizeDirection;
-        }
-
-        // ---- Draw ----
         glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
-        glClear(GL_COLOR_BUFFER_BIT);
+
+        // The vertical bar is bitwise OR. Each buffer flag is a different
+        // power of two, so OR-ing them clears both in one call.
+        // Enable the depth test but forget this and last frame's depth values
+        // survive, which makes the object flicker or vanish.
+        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 
         glUseProgram(shader);
 
-        // Start from the identity matrix: the do-nothing transform.
-        // NOTE the 1.0f. Since GLM 0.9.9, including the current 1.0.3,
-        // a bare glm::mat4 model; is UNINITIALISED and full of garbage.
-        // Your shape will vanish or render as nonsense, with no error.
         glm::mat4 model = glm::mat4(1.0f);
 
-        // ORDER MATTERS. Written top to bottom, these apply in reverse,
-        // so scale is written LAST and therefore happens first.
-        // Swap any two lines and the motion changes completely.
-        model = glm::translate(model, glm::vec3(triOffset, 0.0f, 0.0f));
-        model = glm::rotate(model, curAngle * toRadians, glm::vec3(0.0f, 0.0f, 1.0f));
-        model = glm::scale(model, glm::vec3(curSize, curSize, 1.0f));
+        // Rotate around the Y AXIS, not Z. Picture a pole running straight
+        // up the screen with the pyramid spinning around it, like a
+        // spinning top. Rotating around z would show you nothing new.
+        model = glm::rotate(model, curAngle * toRadians, glm::vec3(0.0f, 1.0f, 0.0f));
+        model = glm::scale(model, glm::vec3(0.4f, 0.4f, 1.0f));
 
-        // Hand the matrix to the shader.
-        //   uniformModel -> the location we looked up earlier
-        //   1            -> we are sending one matrix
-        //   GL_FALSE     -> do not transpose it
-        //   value_ptr    -> a pointer to the raw floats inside the GLM object
         glUniformMatrix4fv(uniformModel, 1, GL_FALSE, glm::value_ptr(model));
 
         glBindVertexArray(VAO);
-        glDrawArrays(GL_TRIANGLES, 0, 3);
+        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, IBO);
+
+        // GL_TRIANGLES     same mode as before
+        // 12               the count of INDICES, not vertices
+        // GL_UNSIGNED_INT  must match the type of indices[]
+        // 0                offset into the index buffer
+        glDrawElements(GL_TRIANGLES, 12, GL_UNSIGNED_INT, 0);
+
+        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
         glBindVertexArray(0);
 
         glUseProgram(0);
@@ -322,95 +321,104 @@ int main()
 }
 
 // =============================================================================
-//  LAB ACTIVITY - YOUR OWN SHAPE, MOVING
+//  THE BRIEF
 // =============================================================================
-//  The program above is your STARTING POINT. Get it running first.
-//  Every value below comes from the digits of YOUR student number, so no two
-//  submissions should look alike. Write your six numbers down before you code.
 //
-//  -------------------------------------------------------------------------
-//  STEP 0 - NUMBER YOUR DIGITS
-//  -------------------------------------------------------------------------
-//    Ignore the dashes and number every digit left to right.
+//  STEP 0 - YOUR SEED VALUES
+//  ---------------------------------------------------------------------------
+//    Ignore the dashes in your student number and number every digit left to
+//    right.
 //
 //        2  0  6  7  5  9  4  7  6          <- example: 20-6759-476
 //       d1 d2 d3 d4 d5 d6 d7 d8 d9
 //
-//    Now read off your six values:
+//       base sides   = 3 + (d9 mod 4)        example -> 5
+//       apex height  = 0.5 + (d1 x 0.1)      example -> 0.7
 //
-//       sides    = 4 + (d9 mod 5)        example -> 5
-//       travel   = 0.3 + d8 * 0.05       example -> 0.65
-//       spin     = (d7 + 1) / 1000       example -> 0.005
-//       minSize  = 0.1 + d1 * 0.05       example -> 0.20
-//       maxSize  = minSize + 0.3         example -> 0.50
-//       yShift   = (d2 - 5) / 20         example -> -0.25
 //
-//    Every digit 0-9 gives a safe value. There are no special cases.
+//  TASK 1 - YOUR PYRAMID
+//  ---------------------------------------------------------------------------
+//    The shape is currently a 3-sided pyramid with its four corners typed out
+//    by hand. Replace it with one whose base has YOUR number of sides, built
+//    in a loop rather than typed out.
 //
-//  -------------------------------------------------------------------------
-//  TASK 1 - YOUR SHAPE                     [edit vertices[] in CreateTriangle]
-//  -------------------------------------------------------------------------
-//       4 -> square     12 vertices        7 -> heptagon   21 vertices
-//       5 -> pentagon   15 vertices        8 -> octagon    24 vertices
-//       6 -> hexagon    18 vertices
+//    Work out for yourself which parts of the program have to change. There
+//    are THREE separate places. Miss any one of them and the shape will be
+//    wrong or invisible, with no error message. Finding all three is the task.
 //
-//    Build it as a triangle fan: one triangle per side, every triangle
-//    sharing the centre point (0, 0).
+//    Ring point i, for i from 0 to sides-1:
+//        float a = i * (360.0f / sides) * toRadians;
+//        x = 0.5f * cosf(a);   y = -1.0f;   z = 0.5f * sinf(a);
 //
-//       float step = 360.0f / sides;
+//    The apex goes LAST in the array, at (0.0f, YOUR apex height, 0.0f), so
+//    its index is the number of sides.
 //
-//       // rim point i
-//       x = 0.5f * cos(i * step * toRadians);
-//       y = 0.5f * sin(i * step * toRadians);
+//    Indices come in two groups:
+//        SIDES     for each i:  i, apex, (i + 1) % sides
+//        BASE FAN  for i from 1 to sides-2:  0, i + 1, i
 //
-//       // triangle i is: (0,0), point i, point i+1
-//       // the LAST triangle wraps back to point 0
+//    Check your numbers against this table before you build:
 //
-//    Sketch it on the -1 to 1 grid on paper first.
-//    Remember to update the count in glDrawArrays to sides * 3.
+//        base sides   vertices   triangles   indices
+//             3           4          4          12
+//             4           5          6          18
+//             5           6          8          24
+//             6           7         10          30
 //
-//  -------------------------------------------------------------------------
-//  TASK 2 - YOUR UNIFORM                          [edit vShader, then main]
-//  -------------------------------------------------------------------------
-//    Add uniform float yShift to the vertex shader and apply it to pos.y.
-//    Do all three steps yourself:
-//       1. declare it in the shader
-//       2. look it up with glGetUniformLocation, at the end of CompileShaders
-//       3. set it with glUniform1f, after glUseProgram
 //
-//    If nothing moves, check your spelling. A name mismatch returns -1 and
-//    then fails silently with no error message at all.
+//  TASK 2 - BREAK THE DEPTH BUFFER
+//  ---------------------------------------------------------------------------
+//    Two separate lines in this program make faces hide each other correctly.
+//    Find them both.
+//      - Disable the first one, run it, note what happens, put it back.
+//      - Now disable the second one instead, run it, note what happens.
+//    The two failures look nothing alike. Put both back when done.
 //
-//  -------------------------------------------------------------------------
-//  TASK 3 - YOUR MOTION
-//  -------------------------------------------------------------------------
-//    Set triMaxOffset to your travel value.
-//    Set the curAngle increment to your spin value.
 //
-//  -------------------------------------------------------------------------
-//  TASK 4 - YOUR PULSE
-//  -------------------------------------------------------------------------
-//    Set minSize and maxSize to your two values.
-//    Make sure curSize starts somewhere between them.
+//  ANSWER IN A COMMENT IN THIS FILE
+//  ---------------------------------------------------------------------------
+//    a) Name the three places you had to change in Task 1, and say what each
+//       one does.
+//    b) How many vertices would you have written out WITHOUT indexing?
+//    c) In a closed solid every edge is shared by exactly two faces. Check two
+//       of your edges by hand and show your working.
+//    d) Describe both failures from Task 2 and explain why they look
+//       different.
+//    e) Change the rotation axis to (0, 0, 1). Why can you no longer tell the
+//       object is 3D? Put it back.
+//    f) The pyramid still looks oddly flat from the side. What is missing?
 //
-//  -------------------------------------------------------------------------
-//  PART 2 - PROVE YOU UNDERSTAND ORDER
-//  -------------------------------------------------------------------------
-//    Reorder the three glm lines in the render loop and run it four times.
-//    Write down what you EXPECT before each run, then what happened.
+// =============================================================================
+//  WHAT TO HAND IN
+// =============================================================================
+//    1. Your student number and your two seed values.
+//    2. This file, finished.
+//    3. Three screenshots: your pyramid from an angle where the extra base
+//       sides are visible, and one of each failure from Task 2.
+//    4. Your written answers to a through f.
 //
-//       A   translate, rotate, scale
-//       B   rotate, translate, scale
-//       C   scale, translate, rotate
-//       D   your own choice
+// =============================================================================
+//  STRETCH GOAL
+// =============================================================================
+//    Turn your shape into a closed BIPYRAMID: add a second apex below the ring
+//    at (0.0f, -2.0f, 0.0f) and the triangles joining it to the ring. The base
+//    fan is no longer needed, because the base is no longer visible.
+//    How many vertices, triangles and indices now? Prove it is still closed.
 //
-//    Then answer in writing: which order gave the motion you actually
-//    wanted, and why did the other three fail?
+// =============================================================================
+//  IF SOMETHING BREAKS
+// =============================================================================
+//    Nothing on screen at all
+//      - Did you update the draw count? It is one of the three places.
+//      - Did you unbind the VAO BEFORE the element array buffer?
 //
-//    Tip: a hexagon looks similar at many angles, so the spin can be hard
-//    to see. Scale one axis differently, or watch a single vertex.
+//    Only part of the shape appears
+//      - The draw count is still the old number.
 //
-//  HAND IN
-//    Your student number, your six seed values, four screenshots,
-//    your predictions, and your written answer.
+//    Shape has a hole or a missing face
+//      - Recount your index triples. Every edge needs exactly two faces.
+//      - Base fan loop runs i from 1 to sides-2, not 0 to sides.
+//
+//    Crash, or a stray face going nowhere
+//      - You left the % off (i + 1) % sides in the ring loop.
 // =============================================================================
